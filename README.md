@@ -7,8 +7,8 @@ Suggest tags, aliases, and a short summary for the current Obsidian note using a
 ## Features
 
 - Command + ribbon icon: **Suggest metadata for current note**
-- Batch command: process a folder (opens review modal per note)
-- Prefers existing vault tags (with fuzzy matching) and optional strict mode (no new tags)
+- Batch command: review every note in a folder and its subfolders, one at a time, with Skip and Stop batch
+- Prefers existing vault tags (a suggestion uses your existing tag when it's the same word, ignoring case and separators) and optional strict mode (no new tags)
 - Review modal with checkboxes for tags (new tags highlighted), editable aliases and summary
 - Regenerate button
 - Append or replace modes for tags, aliases, and summary
