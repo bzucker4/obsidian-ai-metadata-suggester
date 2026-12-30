@@ -11,6 +11,7 @@ import {
   normalizePath,
   requestUrl,
 } from "obsidian";
+import { prepareTags } from "./tags";
 
 interface AIMetadataSuggesterSettings {
   apiKey: string;
@@ -64,6 +65,15 @@ interface AIResponse {
       content?: string;
     };
   }>;
+}
+
+/** How a review ended: applied, skipped, asked for new suggestions, or asked to stop a batch. */
+type ReviewOutcome = "applied" | "skipped" | "regenerate" | "stop";
+
+/** Where a note sits in a batch, shown in the review window. */
+interface BatchPosition {
+  index: number;
+  total: number;
 }
 
 interface TagSuggestion {
@@ -120,33 +130,38 @@ export default class AIMetadataSuggester extends Plugin {
     await this.suggestForFile(file);
   }
 
-  async suggestForFile(file: TFile, silent = false): Promise<boolean> {
+  /**
+   * Get suggestions for a note and wait for the review to finish. Regenerate asks again in the same review.
+   * Returns "skipped" when the note can't be analyzed, so a batch moves on to the next note.
+   */
+  async suggestForFile(file: TFile, batch?: BatchPosition): Promise<ReviewOutcome> {
     if (this.isExcluded(file)) {
-      if (!silent) new Notice("This note is in an excluded folder");
-      return false;
+      if (!batch) new Notice("This note is in an excluded folder");
+      return "skipped";
     }
 
     if (!this.settings.apiKey && !this.isLocalEndpoint()) {
-      if (!silent) new Notice("Please set an API key in settings");
-      return false;
+      new Notice("Please set an API key in settings");
+      return "stop";
     }
 
-    if (!silent) new Notice("Analyzing note...");
-
-    try {
-      const content = await this.app.vault.read(file);
-      const body = this.prepareContent(content);
-      const existingTags = await this.getExistingTags();
-      const existingFm = this.getExistingFrontmatter(file);
-
-      const result = await this.callAI(body, file.basename, existingTags, existingFm);
-
-      new SuggestionModal(this.app, this, file, result, existingTags).open();
-      return true;
-    } catch (e) {
-      console.error(e);
-      if (!silent) new Notice("Failed to get suggestions: " + (e as Error).message);
-      return false;
+    for (;;) {
+      new Notice(batch ? `Analyzing ${file.basename} (${batch.index} of ${batch.total})...` : "Analyzing note...");
+      let result: SuggestionResult;
+      let existingTags: string[];
+      try {
+        const content = await this.app.vault.read(file);
+        const body = this.prepareContent(content);
+        existingTags = await this.getExistingTags();
+        const existingFm = this.getExistingFrontmatter(file);
+        result = await this.callAI(body, file.basename, existingTags, existingFm);
+      } catch (e) {
+        console.error(e);
+        new Notice(`Failed to get suggestions for ${file.basename}: ${(e as Error).message}`);
+        return "skipped";
+      }
+      const outcome = await new SuggestionModal(this.app, this, file, result, existingTags, batch).review();
+      if (outcome !== "regenerate") return outcome;
     }
   }
 
@@ -207,21 +222,6 @@ export default class AIMetadataSuggester extends Plugin {
     this.tagCache = Array.from(tags).sort();
     this.tagCacheTime = now;
     return this.tagCache;
-  }
-
-  fuzzyMatchTag(suggested: string, existing: string[]): string {
-    const lower = suggested.toLowerCase().replace(/[^a-z0-9]/g, "");
-    for (const ex of existing) {
-      const exLower = ex.toLowerCase().replace(/[^a-z0-9]/g, "");
-      if (exLower === lower) return ex;
-    }
-    // simple contains
-    for (const ex of existing) {
-      if (ex.toLowerCase().includes(lower) || lower.includes(ex.toLowerCase())) {
-        return ex;
-      }
-    }
-    return suggested;
   }
 
   async callAI(
@@ -288,11 +288,8 @@ Empty arrays or empty string if nothing useful.`;
       throw new Error("AI returned invalid JSON after retry");
     }
 
-    let tags = Array.isArray(parsed.tags) ? parsed.tags.map((t: unknown) => String(t).trim()).filter(Boolean) : [];
-    tags = tags.slice(0, this.settings.maxTags);
-
-    // Fuzzy match to existing
-    tags = tags.map((t) => this.fuzzyMatchTag(t, existingTags));
+    // Clean each tag so Obsidian accepts it, and match it only to a vault tag that is the same apart from case and separators.
+    let tags = prepareTags(Array.isArray(parsed.tags) ? parsed.tags : [], existingTags, this.settings.maxTags);
 
     if (this.settings.strictExistingTags) {
       const set = new Set(existingTags.map((t) => t.toLowerCase()));
@@ -394,19 +391,37 @@ class SuggestionModal extends Modal {
   tagChecks: TagSuggestion[] = [];
   aliasesEl: HTMLInputElement;
   summaryEl: HTMLTextAreaElement;
+  batch?: BatchPosition;
+  private outcome: ReviewOutcome = "skipped";
+  private resolveReview: ((outcome: ReviewOutcome) => void) | null = null;
 
   constructor(
     app: App,
     plugin: AIMetadataSuggester,
     file: TFile,
     result: SuggestionResult,
-    existingTags: string[]
+    existingTags: string[],
+    batch?: BatchPosition
   ) {
     super(app);
     this.plugin = plugin;
     this.file = file;
     this.result = result;
     this.existingTags = existingTags;
+    this.batch = batch;
+  }
+
+  /** Open the review and resolve once it closes, however it was closed. */
+  review(): Promise<ReviewOutcome> {
+    return new Promise((resolve) => {
+      this.resolveReview = resolve;
+      this.open();
+    });
+  }
+
+  private finish(outcome: ReviewOutcome) {
+    this.outcome = outcome;
+    this.close();
   }
 
   onOpen() {
@@ -414,6 +429,9 @@ class SuggestionModal extends Modal {
     contentEl.empty();
     contentEl.addClass("ai-metadata-modal");
     contentEl.createEl("h2", { text: "Review AI suggestions", cls: "modal-title" });
+    contentEl.createEl("p", {
+      text: this.batch ? `${this.file.basename} (note ${this.batch.index} of ${this.batch.total})` : this.file.basename,
+    });
 
     // Tags with checkboxes
     if (this.result.tags.length) {
@@ -466,21 +484,24 @@ class SuggestionModal extends Modal {
         summary: this.summaryEl ? this.summaryEl.value.trim() : "",
       };
       await this.plugin.applySuggestions(this.file, updated);
-      this.close();
+      this.finish("applied");
     };
 
     const regenBtn = buttonRow.createEl("button", { text: "Regenerate" });
-    regenBtn.onclick = async () => {
-      this.close();
-      await this.plugin.suggestForFile(this.file);
-    };
+    regenBtn.onclick = () => this.finish("regenerate");
 
-    const cancelBtn = buttonRow.createEl("button", { text: "Cancel" });
-    cancelBtn.onclick = () => this.close();
+    const cancelBtn = buttonRow.createEl("button", { text: this.batch ? "Skip" : "Cancel" });
+    cancelBtn.onclick = () => this.finish("skipped");
+    if (this.batch) {
+      const stopBtn = buttonRow.createEl("button", { text: "Stop batch" });
+      stopBtn.onclick = () => this.finish("stop");
+    }
   }
 
   onClose() {
     this.contentEl.empty();
+    this.resolveReview?.(this.outcome);
+    this.resolveReview = null;
   }
 }
 
@@ -496,7 +517,7 @@ class BatchModal extends Modal {
   onOpen() {
     const { contentEl } = this;
     contentEl.createEl("h2", { text: "Batch suggest metadata", cls: "modal-title" });
-    contentEl.createEl("p", { text: "Enter a folder path (relative to vault root). All markdown notes in that folder (non-recursive) will be processed." });
+    contentEl.createEl("p", { text: "Enter a folder path (relative to vault root). The notes in that folder and its subfolders are reviewed one at a time. Skip a note to move on, or stop the batch at any point." });
 
     this.folderEl = contentEl.createEl("input", { type: "text", placeholder: "Inbox" });
     this.folderEl.addClass("full-width");
@@ -517,17 +538,16 @@ class BatchModal extends Modal {
       new Notice("No markdown files found in that folder");
       return;
     }
-    new Notice(`Processing ${files.length} notes...`);
-    let success = 0;
-    for (const file of files) {
-      const ok = await this.plugin.suggestForFile(file, true);
-      if (ok) success++;
-      // simple delay to avoid rate limits
-      await new Promise((r) => window.setTimeout(r, 800));
+    let applied = 0;
+    let reviewed = 0;
+    for (const [i, file] of files.entries()) {
+      const outcome = await this.plugin.suggestForFile(file, { index: i + 1, total: files.length });
+      if (outcome === "stop") break;
+      reviewed++;
+      if (outcome === "applied") applied++;
     }
-    new Notice(`Batch complete. Opened review for ${success} notes.`);
+    new Notice(`Batch finished. Applied suggestions to ${applied} of ${reviewed} notes reviewed.`);
   }
-
   onClose() {
     this.contentEl.empty();
   }
